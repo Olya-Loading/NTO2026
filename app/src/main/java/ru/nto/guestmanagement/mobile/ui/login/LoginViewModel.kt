@@ -46,14 +46,10 @@ class LoginViewModel(private val appContainer: AppContainer, sessionExpired: Boo
                     ApiResult.Unauthorized -> {
                         info = info.copy(errorMessage = "Неверный код")
                     }
-
                     else -> {
                         info = info.copy(errorMessage = "Ошибка входа")
                     }
-
                 }
-
-
             } catch (e: Exception) {
                 info = info.copy(errorMessage = "Ошибка")
             } finally {
