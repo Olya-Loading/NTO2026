@@ -1,62 +1,107 @@
 package ru.nto.guestmanagement.mobile.ui.login
 
-
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import java.io.IOException
 import kotlinx.coroutines.launch
+import ru.nto.guestmanagement.mobile.R
 import ru.nto.guestmanagement.mobile.data.ApiResult
 import ru.nto.guestmanagement.mobile.data.RequestsApi
 import ru.nto.guestmanagement.mobile.di.AppContainer
 
-class LoginViewModel(private val appContainer: AppContainer, sessionExpired: Boolean) :
-    ViewModel() {
-    private val api = RequestsApi(appContainer.httpClient)
-    var info by mutableStateOf(UserLogin("", false, false, null, sessionExpired))
-    fun changeCode(code: String) {
-        info = info.copy(code = code, errorMessage = null, sessionExpired = false)
-    }
+internal class LoginViewModel(
+    container: AppContainer,
+    sessionExpired: Boolean,
+) : ViewModel() {
 
-    val isMatch: Boolean get() = info.code.matches(Regex("^[A-Za-z0-9]{4}\$")) && !info.isLoading
+    private val api = RequestsApi(container.httpClient)
+    private val session = container.session
+
+    var state by mutableStateOf(LoginState(sessionExpired = sessionExpired))
+        private set
 
     init {
-        viewModelScope.launch {
-            val saved = appContainer.session.current()
-            if (!saved.isNullOrBlank()) {
-                info = info.copy(code = saved, isLogin = true)
-            }
+        if (sessionExpired) {
+            state = state.copy(phase = LoginPhase.READY)
+        } else {
+            viewModelScope.launch {
+                try {
+                    val savedCode = session.current()
 
+                    if (savedCode.isNullOrBlank()) {
+                        state = state.copy(phase = LoginPhase.READY)
+                    } else {
+                        state = state.copy(phase = LoginPhase.LOGGED_IN)
+                    }
+                } catch (_: IOException) {
+                    state = state.copy(
+                        phase = LoginPhase.READY,
+                        error = R.string.login_error_other,
+                    )
+                }
+            }
         }
     }
 
+    fun changeCode(code: String) {
+        if (state.phase != LoginPhase.READY || code == state.code) {
+            return
+        }
 
-    fun onClick(onLoggedIn: () -> Unit) {
-        if (!isMatch || info.isLoading) return
+        state = state.copy(
+            code = code,
+            error = null,
+            sessionExpired = false,
+        )
+    }
+
+    fun submit() {
+        if (!state.canSubmit) {
+            return
+        }
+
+        val code = state.code
+
+        state = state.copy(
+            phase = LoginPhase.SUBMITTING,
+            error = null,
+            sessionExpired = false,
+        )
+
         viewModelScope.launch {
-            info = info.copy(isLoading = true, errorMessage = null, sessionExpired = false)
             try {
-                when (api.auth(info.code)) {
+                val result = api.auth(code)
+
+                when (result) {
                     is ApiResult.Success -> {
-                        appContainer.session.save(info.code)
-                        info = info.copy(isLogin = true);
+                        session.save(code)
+
+                        state = state.copy(phase = LoginPhase.LOGGED_IN)
                     }
 
                     ApiResult.Unauthorized -> {
-                        info = info.copy(errorMessage = "Неверный код")
+                        state = state.copy(
+                            phase = LoginPhase.READY,
+                            error = R.string.login_error_unknown_code,
+                        )
                     }
+
                     else -> {
-                        info = info.copy(errorMessage = "Ошибка входа")
+                        state = state.copy(
+                            phase = LoginPhase.READY,
+                            error = R.string.login_error_other,
+                        )
                     }
                 }
-            } catch (e: Exception) {
-                info = info.copy(errorMessage = "Ошибка")
-            } finally {
-                info = info.copy(isLoading = false)
+            } catch (_: IOException) {
+                state = state.copy(
+                    phase = LoginPhase.READY,
+                    error = R.string.login_error_other,
+                )
             }
         }
     }
-
-
 }

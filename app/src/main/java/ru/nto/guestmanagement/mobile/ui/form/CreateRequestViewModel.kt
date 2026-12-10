@@ -5,152 +5,129 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import java.io.IOException
 import kotlinx.coroutines.launch
-import ru.nto.guestmanagement.mobile.data.CreateRequestBody
-import ru.nto.guestmanagement.mobile.data.ErrorBody
-import ru.nto.guestmanagement.mobile.data.RequestDetails
-import ru.nto.guestmanagement.mobile.data.TimeProvider
-import java.time.LocalDateTime
-import kotlin.collections.orEmpty
+import ru.nto.guestmanagement.mobile.R
+import ru.nto.guestmanagement.mobile.data.ApiResult
+import ru.nto.guestmanagement.mobile.data.RequestsApi
+import ru.nto.guestmanagement.mobile.di.AppContainer
 
-internal class ApiHttpException(
-    val code: Int,
-    val errorBody: ErrorBody? = null
-) : Exception("HTTP $code")
+internal class CreateRequestViewModel(container: AppContainer) : ViewModel() {
 
-data class FormState(
-    val body: CreateRequestBody = CreateRequestBody(
-        fullName = "",
-        phone = "",
-        organization = "",
-        purpose = "",
-        validFrom = null,
-        validTo = null
-    ),
-    val date: String = "",
-    val timeFrom: String = "",
-    val timeTo: String = "",
-    val dateError: String? = null,
-    val validFromError: String? = null,
-    val validToError: String? = null,
-    val serverErrors: Map<String, String> = emptyMap(),
-    val generalError: String? = null,
-    val isSubmittedOnce: Boolean = false,
-    val isLoading: Boolean = false
-)
-fun validateForm(state: FormState, now: LocalDateTime): FormState {
-    val date = parseDate(state.date)
-    val from = parseTime(state.timeFrom)
-    val to = parseTime(state.timeTo)
-
-    val dateErr = if (date == null) "Неверный формат или несуществующая дата" else null
-
-    val fromErr = when {
-        from == null -> "Неверный формат времени"
-        date != null && LocalDateTime.of(date, from).isBefore(now) ->
-            "Время начала раньше текущего"
-        else -> null
-    }
-    val toErr = when {
-        to == null -> "Неверный формат времени"
-        from != null && !to.isAfter(from) ->
-            "Время окончания должно быть позже начала"
-        else -> null
-    }
-    return state.copy(
-        dateError = dateErr,
-        validFromError = fromErr,
-        validToError = toErr
-    )
-}
-class CreateRequestViewModel(
-    private val timeProvider: TimeProvider,
-    private val sendRequest: suspend (CreateRequestBody) -> Result<RequestDetails>
-) : ViewModel() {
+    private val api = RequestsApi(container.httpClient)
+    private val session = container.session
+    private val timeProvider = container.timeProvider
+    private val fieldsEditedWhileSending = mutableSetOf<FormField>()
 
     var state by mutableStateOf(FormState())
         private set
 
-    fun onFieldChange(
-        fullName: String = state.body.fullName.orEmpty(),
-        phone: String = state.body.phone.orEmpty(),
-        organization: String = state.body.organization.orEmpty(),
-        purpose: String = state.body.purpose.orEmpty(),
-        date: String = state.date,
-        timeFrom: String = state.timeFrom,
-        timeTo: String = state.timeTo
-    ) {
-        val nextServerErrors = state.serverErrors.toMutableMap()
-        if (fullName != state.body.fullName) nextServerErrors.remove("fullName")
-        if (phone != state.body.phone) nextServerErrors.remove("phone")
-        if (organization != state.body.organization) nextServerErrors.remove("organization")
-        if (purpose != state.body.purpose) nextServerErrors.remove("purpose")
-        if (timeFrom != state.timeFrom) nextServerErrors.remove("validFrom")
-        if (timeTo != state.timeTo) nextServerErrors.remove("validTo")
-        val updated = state.copy(
-            body = state.body.copy(
-                fullName = fullName,
-                phone = phone,
-                organization = organization,
-                purpose = purpose
-            ),
-            date = date,
-            timeFrom = timeFrom,
-            timeTo = timeTo,
-            serverErrors = nextServerErrors,
-            generalError = null
-        )
-        state = if (updated.isSubmittedOnce) {
-            validateForm(updated, timeProvider.now())
-        } else {
-            updated
-        }
-    }
-    fun onSubmitClick(onSuccessNavigate: () -> Unit) {
-        if (state.isLoading) return
-
-        val checked = validateForm(
-            state.copy(isSubmittedOnce = true, generalError = null),
-            timeProvider.now()
-        )
-        state = checked
-        if (checked.dateError != null || checked.validFromError != null || checked.validToError != null) {
+    fun changeField(field: FormField, value: String) {
+        if (value == state.input(field)) {
             return
         }
-        val date = parseDate(checked.date) ?: return
-        val from = parseTime(checked.timeFrom) ?: return
-        val to = parseTime(checked.timeTo) ?: return
 
-        val requestBody = CreateRequestBody(
-            fullName = checked.body.fullName?.trim()?.ifEmpty { null },
-            phone = checked.body.phone?.trim()?.ifEmpty { null },
-            organization = checked.body.organization?.trim()?.ifEmpty { null },
-            purpose = checked.body.purpose?.trim()?.ifEmpty { null },
-            validFrom = formatForApi(date, from),
-            validTo = formatForApi(date, to)
+        if (state.isLoading) {
+            fieldsEditedWhileSending.add(field)
+        }
+
+        val inputs = state.inputs.toMutableMap()
+        inputs[field] = value
+
+        val serverErrors = state.serverErrors.toMutableMap()
+        serverErrors.remove(field)
+
+        val updated = state.copy(
+            inputs = inputs,
+            serverErrors = serverErrors,
+            commonError = null,
         )
 
+        if (updated.hasSubmitted) {
+            val validation = validateForm(updated, timeProvider.now())
+
+            state = updated.copy(clientErrors = validation.errors)
+        } else {
+            state = updated
+        }
+    }
+
+    fun submit() {
+        if (state.isLoading || state.destination != null) {
+            return
+        }
+
+        val validation = validateForm(state, timeProvider.now())
+        val body = validation.body
+
+        state = state.copy(
+            clientErrors = validation.errors,
+            commonError = null,
+            hasSubmitted = true,
+            isLoading = body != null,
+        )
+
+        if (body == null) {
+            return
+        }
+
+        fieldsEditedWhileSending.clear()
+
         viewModelScope.launch {
-            state = state.copy(isLoading = true)
             try {
-                sendRequest(requestBody).getOrThrow()
-                onSuccessNavigate()
-            } catch (e: ApiHttpException) {
-                when (e.code) {
-                    400 -> state = state.copy(
-                        serverErrors = e.errorBody?.errors.orEmpty()
-                    )
-                    409 -> state = state.copy(
-                        generalError = "На это время уже есть заявка для указанного телефона"
-                    )
-                    else -> state = state.copy(
-                        generalError = "Ошибка сервера. Попробуйте ещё раз"
-                    )
+                val code = session.current()
+
+                val result = if (code == null) {
+                    ApiResult.Unauthorized
+                } else {
+                    api.create(code, body)
                 }
-            } catch (_: Exception) {
-                state = state.copy(
-                    generalError = "Нет соединения с интернетом. Попробуйте ещё раз"
-                )
+
+                when (result) {
+                    is ApiResult.Success -> {
+                        state = state.copy(destination = FormDestination.CREATED)
+                    }
+
+                    ApiResult.Unauthorized -> {
+                        session.clear()
+
+                        state = state.copy(destination = FormDestination.SESSION_EXPIRED)
+                    }
+
+                    is ApiResult.FieldErrors -> {
+                        val errors = state.serverErrors.toMutableMap()
+
+                        for (field in FormField.entries) {
+                            val key = field.serverKey
+
+                            if (key == null || field in fieldsEditedWhileSending) {
+                                continue
+                            }
+
+                            val message = result.errors[key]
+
+                            if (message != null) {
+                                errors[field] = message
+                            }
+                        }
+
+                        state = state.copy(serverErrors = errors)
+                    }
+
+                    is ApiResult.Conflict -> {
+                        state = state.copy(commonError = R.string.form_error_duplicate)
+                    }
+
+                    is ApiResult.Failure, ApiResult.Network -> {
+                        state = state.copy(commonError = R.string.form_error_network)
+                    }
+
+                    ApiResult.NotFound -> {
+                        state = state.copy(commonError = R.string.form_error_other)
+                    }
+                }
+            } catch (_: IOException) {
+                state = state.copy(commonError = R.string.form_error_network)
             } finally {
                 state = state.copy(isLoading = false)
             }
